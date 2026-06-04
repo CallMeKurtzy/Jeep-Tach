@@ -1,0 +1,223 @@
+/*
+  Jeep TJ 4.0 CKP to Jeep TJ 2.5 tach signal converter
+
+  Target board: Arduino Uno R3
+  Arduino IDE: 2.3.7
+
+  Purpose:
+    Read the 4.0 flywheel CKP pattern, which has three 4-pulse groups per
+    crankshaft revolution, and synthesize a 2.5-style tach signal with two
+    4-pulse groups per crankshaft revolution.
+
+  Notes:
+    - The interrupt routine only records timing from the incoming flywheel.
+    - The main loop copies that timing briefly with interrupts disabled.
+    - Output is generated in loop() so incoming CKP interrupts can still run.
+    - CPS output is held low for one crankshaft revolution and released for
+      the next, matching a 50% duty cam signal at half crankshaft speed.
+    - ECU and CPS outputs are treated like open-drain outputs:
+        pinMode(pin, OUTPUT) + LOW = pull signal to ground
+        pinMode(pin, INPUT)        = release signal to external pull-up
+
+  WARNING:
+    This sketch is intended only for retaining OEM gauge/tach functionality.
+    It does not reproduce a factory-valid crank/cam relationship for gasoline
+    fuel injection or ignition timing.
+*/
+
+const byte hallPin = 2;  // CKP input from 4.0 flywheel sensor signal
+const byte ecuPin = 6;   // Synthesized CKP output to ECU
+const byte camPin = 5;   // CPS wake-up/simulation output
+
+// Sanity limits for accepting a measured revolution time.
+// 5000 us = 12000 RPM, 1000000 us = 60 RPM.
+const unsigned long minimumRevMicros = 5000UL;
+const unsigned long maximumRevMicros = 1000000UL;
+
+// Output pulse shape in crankshaft degrees, stored as tenths of a degree.
+// 20 = 2.0 degrees, 150 = 15.0 degrees.
+// At 600 RPM: 2.0 deg low = about 555 us, 15.0 deg gap = about 4166 us.
+const unsigned int pulseLowTenthsDegrees = 20;
+const unsigned int pulseGapTenthsDegrees = 150;
+const unsigned int minimumPulseMicros = 20;
+
+// Field-test phase trim for the synthesized 2.5-style CKP groups.
+// 0 = first output group starts at the measured 4.0 revolution boundary.
+// Increase this value to delay both output groups later in the revolution.
+const unsigned int outputPhaseDegrees = 0;
+
+volatile byte inputPulseCount = 0;           // Counts pulses inside one flywheel group
+volatile byte inputGroupCount = 0;           // Counts 4-pulse groups: 0, 1, 2
+volatile byte inputRevNumber = 0;            // Changes when a full input revolution is measured
+volatile unsigned long lastInputRevAt = 0;   // Timestamp of previous full input revolution
+volatile unsigned long inputRevMicros = 0;   // Measured crankshaft revolution time
+volatile unsigned long inputRevStart = 0;    // Timestamp of latest full revolution boundary
+
+byte lastHandledRevNumber = 0;
+byte nextOutputGroup = 2;  // 0 or 1 means scheduled, 2 means idle
+unsigned long outputRevMicros = 0;
+unsigned long outputRevStart = 0;
+unsigned long outputPhaseMicros = 0;
+boolean signalActive = false;
+boolean camOutputLow = false;
+boolean camStatePending = false;
+boolean pendingCamOutputLow = false;
+byte camRevPhase = 0;  // 0 = low revolution, 1 = released revolution
+unsigned long camStateChangeAt = 0;
+
+void pullLow(byte pin) {
+  digitalWrite(pin, LOW);
+  pinMode(pin, OUTPUT);
+}
+
+void releaseLine(byte pin) {
+  pinMode(pin, INPUT);
+  digitalWrite(pin, LOW);  // Keep pull-up disabled while released.
+}
+
+boolean timeReached(unsigned long nowMicros, unsigned long targetMicros) {
+  return ((signed long)(nowMicros - targetMicros) >= 0);
+}
+
+unsigned long crankDegreesToMicros(unsigned long revMicros, unsigned int tenthsDegrees) {
+  return (revMicros * tenthsDegrees) / 3600UL;
+}
+
+void waitMicros(unsigned long waitTime) {
+  unsigned long startTime = micros();
+
+  while ((signed long)(micros() - startTime) < (signed long)waitTime) {
+    // Keep interrupts enabled while waiting.
+  }
+}
+
+void sendCrankGroup(unsigned long revMicros) {
+  unsigned long pulseLowMicros = crankDegreesToMicros(revMicros, pulseLowTenthsDegrees);
+  unsigned long pulseGapMicros = crankDegreesToMicros(revMicros, pulseGapTenthsDegrees);
+
+  if (pulseLowMicros < minimumPulseMicros) {
+    pulseLowMicros = minimumPulseMicros;
+  }
+
+  if (pulseGapMicros < minimumPulseMicros) {
+    pulseGapMicros = minimumPulseMicros;
+  }
+
+  for (byte pulse = 0; pulse < 4; pulse++) {
+    pullLow(ecuPin);
+    waitMicros(pulseLowMicros);
+
+    releaseLine(ecuPin);
+
+    if (pulse < 3) {
+      waitMicros(pulseGapMicros);
+    }
+  }
+}
+
+void updateCamOutput() {
+  if (!signalActive) {
+    releaseLine(camPin);
+    return;
+  }
+
+  unsigned long nowMicros = micros();
+
+  if (camStatePending && timeReached(nowMicros, camStateChangeAt)) {
+    camOutputLow = pendingCamOutputLow;
+    camStatePending = false;
+  }
+
+  if (camOutputLow) {
+    pullLow(camPin);
+  } else {
+    releaseLine(camPin);
+  }
+}
+
+void hallSignal() {
+  unsigned long edgeTime = micros();
+
+  inputPulseCount++;
+
+  if (inputPulseCount >= 4) {
+    inputPulseCount = 0;
+    inputGroupCount++;
+
+    if (inputGroupCount >= 3) {
+      inputGroupCount = 0;
+
+      if (lastInputRevAt > 0) {
+        inputRevMicros = edgeTime - lastInputRevAt;
+        inputRevStart = edgeTime;
+        inputRevNumber++;
+      }
+
+      lastInputRevAt = edgeTime;
+    }
+  }
+}
+
+void setup() {
+  pinMode(hallPin, INPUT_PULLUP);
+
+  releaseLine(ecuPin);
+  releaseLine(camPin);
+
+  attachInterrupt(digitalPinToInterrupt(hallPin), hallSignal, RISING);
+}
+
+void loop() {
+  byte localRevNumber;
+  unsigned long localRevMicros;
+  unsigned long localRevStart;
+
+  noInterrupts();
+  localRevNumber = inputRevNumber;
+  localRevMicros = inputRevMicros;
+  localRevStart = inputRevStart;
+  interrupts();
+
+  if (localRevNumber != lastHandledRevNumber) {
+    lastHandledRevNumber = localRevNumber;
+
+    if ((localRevMicros >= minimumRevMicros) && (localRevMicros <= maximumRevMicros)) {
+      outputRevMicros = localRevMicros;
+      outputRevStart = localRevStart;
+      outputPhaseMicros = (localRevMicros * outputPhaseDegrees) / 360UL;
+      nextOutputGroup = 0;
+      signalActive = true;
+      pendingCamOutputLow = (camRevPhase == 0);
+      camStateChangeAt = outputRevStart + outputPhaseMicros;
+      camStatePending = true;
+      camRevPhase++;
+
+      if (camRevPhase >= 2) {
+        camRevPhase = 0;
+      }
+    } else {
+      releaseLine(ecuPin);
+      releaseLine(camPin);
+      nextOutputGroup = 2;
+      signalActive = false;
+      camOutputLow = false;
+      camStatePending = false;
+      pendingCamOutputLow = false;
+      camRevPhase = 0;
+    }
+  }
+
+  updateCamOutput();
+
+  if (nextOutputGroup < 2) {
+    unsigned long nowMicros = micros();
+    unsigned long targetMicros = outputRevStart + outputPhaseMicros + ((outputRevMicros / 2) * nextOutputGroup);
+
+    if (timeReached(nowMicros, targetMicros)) {
+      sendCrankGroup(outputRevMicros);
+      nextOutputGroup++;
+    }
+  } else {
+    releaseLine(ecuPin);
+  }
+}
