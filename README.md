@@ -1,2 +1,2 @@
 # Jeep-Tach
-3-pulse to 2-pulse converter
+3-pulse group to 2-pulse group converter
